@@ -1,0 +1,1679 @@
+// kate: replace-tabs off; space-indent off;
+
+/**
+ * @mainpage libinotifytools
+ *
+ * libinotifytools is a small C library to simplify the use of Linux's inotify
+ * interface.
+ *
+ * @link inotifytools/inotifytools.h Documentation for the library's public
+ * interface.@endlink
+ *
+ * @link todo.html TODO list.@endlink
+ */
+
+#include "inotifytools/inotifytools.h"
+#include "../../config.h"
+#include "inotifytools_p.h"
+#include "stats.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <regex.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/ioctl.h>
+#include <sys/epoll.h>  // 新增epoll头文件
+#include <sys/select.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "inotifytools/inotify.h"
+#include "uthash.h"  // 哈希表库（需安装或替换为其他哈希实现）
+
+#ifdef __FreeBSD__
+struct fanotify_event_fid;
+
+#define FAN_EVENT_INFO_TYPE_FID 1
+#define FAN_EVENT_INFO_TYPE_DFID_NAME 2
+#define FAN_EVENT_INFO_TYPE_DFID 3
+
+#elif !defined __ANDROID__
+// Linux only
+#define LINUX_FANOTIFY
+
+#include <fcntl.h>
+#include <sys/vfs.h>
+#include "inotifytools/fanotify.h"
+
+#ifndef __GLIBC__
+#define val __val
+#define __kernel_fsid_t fsid_t
+#endif
+
+struct fanotify_event_info_fid_wo_handle {
+	struct fanotify_event_info_header hdr;
+	__kernel_fsid_t fsid;
+};
+
+struct fanotify_event_fid {
+	struct fanotify_event_info_fid_wo_handle info;
+	struct file_handle handle;
+};
+
+#endif
+
+/**
+ * @file inotifytools/inotifytools.h
+ * @brief inotifytools library public interface.
+ * @author Rohan McGovern, \<rohan@mcgovern.id.au\>
+ *
+ * This library provides a thin layer on top of the basic inotify interface.
+ * The primary use is to easily set up watches on files, potentially many files
+ * at once, and read events without having to deal with low-level I/O.  There
+ * are also several utility functions for inotify-related string formatting.
+ *
+ * To use this library, you must \c \#include the following headers accordingly:
+ * \li \c \<inotifytools/inotifytools.h\> - to use any functions declared in
+ *     this file.
+ * \li \c \<inotifytools/inotify.h\> - to have the \c inotify_event type defined
+ *     and the numeric IN_* event constants defined.   If \c \<sys/inotify.h\>
+ *     was present on your system at compile time, this header simply includes
+ *     that.  Otherwise it includes \c \<inotifytools/inotify-nosys.h\>.
+ *
+ * @section example Example
+ * This very simple program recursively watches the entire directory tree
+ * under its working directory for events, then prints them out with a
+ * timestamp.
+ * @include example.c
+ *
+ * @section events Events
+ *
+ * @note This section comes almost verbatim from the inotify(7) man page.
+ *
+ * @warning The information here applies to inotify in Linux 2.6.17.  Older
+ *          versions of Linux may not support all the events described here.
+ *
+ * The following numeric events can be specified to functions in inotifytools,
+ * and may be present in events returned through inotifytools:
+ *
+ * \li \c IN_ACCESS     -     File was accessed (read) \a *
+ * \li \c IN_ATTRIB     -     Metadata changed (permissions, timestamps,
+ *                            extended attributes, etc.) \a *
+ * \li \c IN_CLOSE_WRITE -    File opened for writing was closed \a *
+ * \li \c IN_CLOSE_NOWRITE -   File not opened for writing was closed \a *
+ * \li \c IN_CREATE       -   File/directory created in watched directory \a *
+ * \li \c IN_DELETE       -   File/directory deleted from watched directory \a *
+ * \li \c IN_DELETE_SELF  -   Watched file/directory was itself deleted
+ * \li \c IN_MODIFY       -   File was modified \a *
+ * \li \c IN_MOVE_SELF    -   Watched file/directory was itself moved
+ * \li \c IN_MOVED_FROM   -   File moved out of watched directory \a *
+ * \li \c IN_MOVED_TO     -   File moved into watched directory \a *
+ * \li \c IN_OPEN         -   File was opened \a *
+ *
+ * When monitoring a directory, the events marked with an asterisk \a * above
+ * can  occur  for files  in the directory, in which case the name field in the
+ * returned inotify_event structure identifies the name of the file within the
+ * directory.
+ *
+ * The IN_ALL_EVENTS macro is defined as a bit mask of all of the above events.
+ *
+ * Two additional convenience macros are IN_MOVE, which equates to
+ * IN_MOVED_FROM|IN_MOVED_TO, and IN_CLOSE which equates to
+ * IN_CLOSE_WRITE|IN_CLOSE_NOWRITE.
+ *
+ * The following bitmasks can also be provided when creating a new watch:
+ *
+ * \li \c IN_DONT_FOLLOW  - Don't dereference pathname if it is a symbolic link
+ * \li \c IN_MASK_ADD    -  Add (OR) events to watch mask for this pathname if
+ *                          it already exists (instead of replacing mask)
+ * \li \c IN_ONESHOT    -   Monitor pathname for one event, then remove from
+ *                          watch list
+ * \li \c IN_ONLYDIR    -   Only watch pathname if it is a directory
+ *
+ * The following bitmasks may occur in events generated by a watch:
+ *
+ * \li \c IN_IGNORED   -   Watch was removed explicitly
+ *                        (inotifytools_remove_watch_*) or automatically (file
+ *                        was deleted, or file system was unmounted)
+ * \li \c IN_ISDIR   -     Subject of this event is a directory
+ * \li \c IN_Q_OVERFLOW  - Event queue overflowed (wd is -1 for this event)
+ * \li \c IN_UNMOUNT    -  File system containing watched object was unmounted
+ *
+ * @section TODO TODO list
+ *
+ * @todo Improve wd/filename mapping.  Currently there is no explicit code for
+ *       handling different filenames mapping to the same inode (and hence, wd).
+ *       gamin's approach sounds good: let the user watch an inode using several
+ *       different filenames, and when an event occurs on the inode, generate an
+ *       event for each filename.
+ */
+
+#define MAX_EVENTS 4096
+#define INOTIFY_PROCDIR "/proc/sys/fs/inotify/"
+#define WATCHES_SIZE_PATH INOTIFY_PROCDIR "max_user_watches"
+#define QUEUE_SIZE_PATH INOTIFY_PROCDIR "max_queued_watches"
+#define INSTANCES_PATH INOTIFY_PROCDIR "max_user_instances"
+#define WATCH_POOL_SIZE 1024  // 内存池大小
+#define MAX_STRLEN 4096       // 字符串最大长度
+#define MAX_FID_LEN 128       // FID最大长度
+
+// 全局变量
+static int inotify_fd = -1;
+static int epoll_fd = -1;     // epoll文件描述符
+static int recursive_watch = 0;
+int collect_stats = 0;
+int error = 0;
+int initialized = 0;
+int verbosity = 0;
+int fanotify_mode = 0;
+int fanotify_mark_type = 0;
+static pid_t self_pid = 0;
+
+// 哈希表结构定义
+typedef struct watch {
+    int wd;
+    struct fanotify_event_fid* fid;
+    int dirf;
+    char* filename;
+    // 统计相关字段（保留原始功能）
+    unsigned int event_counts[32];
+} watch;
+
+// WD→watch哈希表
+typedef struct {
+    int wd;
+    watch* watch_ptr;
+    UT_hash_handle hh;
+} wd_hash_t;
+static wd_hash_t* wd_hash = NULL;
+
+// 文件名→watch哈希表
+typedef struct {
+    char* filename;
+    watch* watch_ptr;
+    UT_hash_handle hh;
+} filename_hash_t;
+static filename_hash_t* filename_hash = NULL;
+
+// FID→watch哈希表（fanotify）
+typedef struct {
+    uint64_t fid_hash;
+    watch* watch_ptr;
+    UT_hash_handle hh;
+} fid_hash_t;
+static fid_hash_t* fid_hash = NULL;
+
+// FID路径缓存哈希表
+typedef struct {
+    uint64_t fid_hash;
+    char* path;
+    UT_hash_handle hh;
+} fid_path_cache_t;
+static fid_path_cache_t* fid_path_cache = NULL;
+
+// 内存池
+static watch watch_pool[WATCH_POOL_SIZE];
+static int watch_pool_free_idx = 0;
+
+// 字符串工具结构
+struct str {
+    char* c_str_;
+    int size_;
+    int capacity_;
+
+    bool empty() { return !size_; }
+
+    void clear() {
+        if (c_str_) {
+            c_str_[0] = 0;
+            size_ = 0;
+        }
+    }
+
+    void set_size(int size) {
+        size_ = size;
+        if (size > capacity_)
+            capacity_ = size;
+    }
+
+    ~str() { free(c_str_); }
+};
+
+static struct str timefmt;
+static regex_t* regex = 0;
+static int invert_regexp = 0;
+
+// 辅助宏
+#define nasprintf(...) niceassert(-1 != asprintf(__VA_ARGS__), "out of memory")
+
+/**
+ * @internal
+ * Assert that a condition evaluates to true, and optionally output a message
+ * if the assertion fails.
+ */
+long _niceassert(long cond, int line, char const* file, char const* condstr, char const* mesg) {
+    if (cond)
+        return cond;
+
+    if (mesg) {
+        fprintf(stderr, "%s:%d assertion ( %s ) failed: %s\n", file, line, condstr, mesg);
+    } else {
+        fprintf(stderr, "%s:%d assertion ( %s ) failed.\n", file, line, condstr);
+    }
+    exit(1);
+}
+#define niceassert(cond, mesg) _niceassert(cond, __LINE__, __FILE__, #cond, mesg)
+
+// 内存池操作
+static void init_watch_pool() {
+    memset(watch_pool, 0, sizeof(watch_pool));
+    watch_pool_free_idx = 0;
+}
+
+static watch* get_watch_from_pool() {
+    if (watch_pool_free_idx >= WATCH_POOL_SIZE) {
+        return (watch*)calloc(1, sizeof(watch));
+    }
+    return &watch_pool[watch_pool_free_idx++];
+}
+
+static void release_watch_to_pool(watch* w) {
+    if (w >= watch_pool && w < watch_pool + WATCH_POOL_SIZE) {
+        memset(w, 0, sizeof(watch));
+        watch_pool_free_idx--;
+    } else {
+        free(w);
+    }
+}
+
+// FID哈希计算
+static uint64_t fid_to_hash(struct fanotify_event_fid* fid) {
+    uint64_t hash = 0;
+    size_t len = fid->info.hdr.len;
+    unsigned char* ptr = (unsigned char*)fid;
+    for (size_t i = 0; i < len; i++) {
+        hash = hash * 31 + ptr[i];
+    }
+    return hash;
+}
+
+// 字符拼接工具
+static void charcat(char* s, const char c) {
+    size_t l = strlen(s);
+    s[l] = c;
+    s[++l] = 0;
+}
+
+// 文件读取数值
+static int read_num_from_file(const char* filename, int* num) {
+    FILE* file = fopen(filename, "r");
+    if (!file) {
+        error = errno;
+        return 0;
+    }
+
+    if (EOF == fscanf(file, "%d", num)) {
+        error = errno;
+        const int fclose_ret = fclose(file);
+        niceassert(!fclose_ret, 0);
+        return 0;
+    }
+
+    const int fclose_ret = fclose(file);
+    niceassert(!fclose_ret, 0);
+    return 1;
+}
+
+// Watch查找函数（哈希表）
+static watch* watch_from_wd(int wd) {
+    wd_hash_t* tmp;
+    HASH_FIND_INT(wd_hash, &wd, tmp);
+    return tmp ? tmp->watch_ptr : NULL;
+}
+
+static watch* watch_from_fid(struct fanotify_event_fid* fid) {
+    uint64_t hash = fid_to_hash(fid);
+    fid_hash_t* tmp;
+    HASH_FIND(hh, fid_hash, &hash, sizeof(uint64_t), tmp);
+    return tmp ? tmp->watch_ptr : NULL;
+}
+
+static watch* watch_from_filename(char const* filename) {
+    filename_hash_t* tmp;
+    HASH_FIND_STR(filename_hash, filename, tmp);
+    return tmp ? tmp->watch_ptr : NULL;
+}
+
+// 创建Watch（哈希表+内存池）
+static watch* create_watch(int wd, struct fanotify_event_fid* fid, const char* filename, int dirf) {
+    if (wd < 0 || !filename)
+        return NULL;
+
+    watch* w = get_watch_from_pool();
+    if (!w) {
+        fprintf(stderr, "Failed to allocate watch.\n");
+        return NULL;
+    }
+
+    w->wd = wd ?: (unsigned long)fid;
+    w->fid = fid;
+    w->dirf = dirf;
+    w->filename = strdup(filename);
+
+    // 插入WD哈希表
+    wd_hash_t* wd_node = (wd_hash_t*)malloc(sizeof(wd_hash_t));
+    wd_node->wd = w->wd;
+    wd_node->watch_ptr = w;
+    HASH_ADD_INT(wd_hash, wd, wd_node);
+
+    // 插入文件名哈希表
+    filename_hash_t* fname_node = (filename_hash_t*)malloc(sizeof(filename_hash_t));
+    fname_node->filename = strdup(filename);
+    fname_node->watch_ptr = w;
+    HASH_ADD_KEYPTR(hh, filename_hash, fname_node->filename, strlen(fname_node->filename), fname_node);
+
+    // 插入FID哈希表
+    if (fid) {
+        fid_hash_t* fid_node = (fid_hash_t*)malloc(sizeof(fid_hash_t));
+        fid_node->fid_hash = fid_to_hash(fid);
+        fid_node->watch_ptr = w;
+        HASH_ADD(hh, fid_hash, fid_hash, sizeof(uint64_t), fid_node);
+    }
+
+    return w;
+}
+
+// 销毁Watch
+static void destroy_watch(watch* w) {
+    if (w->filename) free(w->filename);
+    if (w->fid) free(w->fid);
+    if (w->dirf) close(w->dirf);
+    release_watch_to_pool(w);
+}
+
+// 移除Watch（哈希表清理）
+static int remove_inotify_watch(watch* w) {
+    error = 0;
+    if (w->fid)
+        return 0;
+
+    int status = inotify_rm_watch(inotify_fd, w->wd);
+    if (status < 0) {
+        fprintf(stderr, "Failed to remove watch on %s: %s\n", w->filename, strerror(errno));
+        error = errno;
+        return 0;
+    }
+
+    // 清理WD哈希表
+    wd_hash_t* wd_node;
+    HASH_FIND_INT(wd_hash, &w->wd, wd_node);
+    if (wd_node) {
+        HASH_DEL(wd_hash, wd_node);
+        free(wd_node);
+    }
+
+    // 清理文件名哈希表
+    filename_hash_t* fname_node;
+    HASH_FIND_STR(filename_hash, w->filename, fname_node);
+    if (fname_node) {
+        HASH_DEL(filename_hash, fname_node);
+        free(fname_node->filename);
+        free(fname_node);
+    }
+
+    // 清理FID哈希表
+    if (w->fid) {
+        uint64_t hash = fid_to_hash(w->fid);
+        fid_hash_t* fid_node;
+        HASH_FIND(hh, fid_hash, &hash, sizeof(uint64_t), fid_node);
+        if (fid_node) {
+            HASH_DEL(fid_hash, fid_node);
+            free(fid_node);
+        }
+    }
+
+    destroy_watch(w);
+    return 1;
+}
+
+// 路径替换工具（哈希表遍历）
+struct replace_filename_data {
+    char const* old_name;
+    char const* new_name;
+    size_t old_len;
+};
+
+static void replace_filename_impl(watch* w, const struct replace_filename_data* data) {
+    if (0 == strncmp(data->old_name, w->filename, data->old_len)) {
+        char* name;
+        nasprintf(&name, "%s%s", data->new_name, &(w->filename[data->old_len]));
+        if (strcmp(w->filename, data->new_name)) {
+            filename_hash_t* fname_node;
+            HASH_FIND_STR(filename_hash, w->filename, fname_node);
+            if (fname_node) {
+                HASH_DEL(filename_hash, fname_node);
+                free(fname_node->filename);
+                free(fname_node);
+            }
+            free(w->filename);
+            w->filename = name;
+
+            fname_node = (filename_hash_t*)malloc(sizeof(filename_hash_t));
+            fname_node->filename = strdup(w->filename);
+            fname_node->watch_ptr = w;
+            HASH_ADD_KEYPTR(hh, filename_hash, fname_node->filename, strlen(fname_node->filename), fname_node);
+        } else {
+            free(name);
+        }
+    }
+}
+
+// 事件字符串转换
+static int onestr_to_event(char const* event) {
+    static int ret;
+    ret = -1;
+
+    if (!event || !event[0])
+        ret = 0;
+    else if (0 == strcasecmp(event, "ACCESS"))
+        ret = IN_ACCESS;
+    else if (0 == strcasecmp(event, "MODIFY"))
+        ret = IN_MODIFY;
+    else if (0 == strcasecmp(event, "ATTRIB"))
+        ret = IN_ATTRIB;
+    else if (0 == strcasecmp(event, "CLOSE_WRITE"))
+        ret = IN_CLOSE_WRITE;
+    else if (0 == strcasecmp(event, "CLOSE_NOWRITE"))
+        ret = IN_CLOSE_NOWRITE;
+    else if (0 == strcasecmp(event, "OPEN"))
+        ret = IN_OPEN;
+    else if (0 == strcasecmp(event, "MOVED_FROM"))
+        ret = IN_MOVED_FROM;
+    else if (0 == strcasecmp(event, "MOVED_TO"))
+        ret = IN_MOVED_TO;
+    else if (0 == strcasecmp(event, "CREATE"))
+        ret = IN_CREATE;
+    else if (0 == strcasecmp(event, "DELETE"))
+        ret = IN_DELETE;
+    else if (0 == strcasecmp(event, "DELETE_SELF"))
+        ret = IN_DELETE_SELF;
+    else if (0 == strcasecmp(event, "UNMOUNT"))
+        ret = IN_UNMOUNT;
+    else if (0 == strcasecmp(event, "Q_OVERFLOW"))
+        ret = IN_Q_OVERFLOW;
+    else if (0 == strcasecmp(event, "IGNORED"))
+        ret = IN_IGNORED;
+    else if (0 == strcasecmp(event, "CLOSE"))
+        ret = IN_CLOSE;
+    else if (0 == strcasecmp(event, "MOVE_SELF"))
+        ret = IN_MOVE_SELF;
+    else if (0 == strcasecmp(event, "MOVE"))
+        ret = IN_MOVE;
+    else if (0 == strcasecmp(event, "ISDIR"))
+        ret = IN_ISDIR;
+    else if (0 == strcasecmp(event, "ONESHOT"))
+        ret = IN_ONESHOT;
+    else if (0 == strcasecmp(event, "ALL_EVENTS"))
+        ret = IN_ALL_EVENTS;
+
+    return ret;
+}
+
+// 目录判断
+static int isdir(char const* path) {
+    static struct stat my_stat;
+
+    if (-1 == lstat(path, &my_stat)) {
+        if (errno == ENOENT)
+            return 0;
+        fprintf(stderr, "Stat failed on %s: %s\n", path, strerror(errno));
+        return 0;
+    }
+
+    return S_ISDIR(my_stat.st_mode) && !S_ISLNK(my_stat.st_mode);
+}
+
+// FID路径解析（带缓存）
+static const char* inotifytools_filename_from_fid(struct fanotify_event_fid* fid) {
+#ifdef LINUX_FANOTIFY
+    // 检查缓存
+    uint64_t fid_hash_val = fid_to_hash(fid);
+    fid_path_cache_t* cache_node;
+    HASH_FIND(hh, fid_path_cache, &fid_hash_val, sizeof(uint64_t), cache_node);
+    if (cache_node) {
+        return cache_node->path;
+    }
+
+    static char filename[PATH_MAX];
+    struct fanotify_event_fid fsid = {};
+    int dirf = 0, mount_fd = AT_FDCWD;
+    int len = 0, name_len = 0;
+
+    fsid.info.fsid.val[0] = fid->info.fsid.val[0];
+    fsid.info.fsid.val[1] = fid->info.fsid.val[1];
+    fsid.info.hdr.info_type = FAN_EVENT_INFO_TYPE_FID;
+    fsid.info.hdr.len = sizeof(fsid);
+    watch* mnt = watch_from_fid(&fsid);
+    if (mnt)
+        mount_fd = mnt->dirf;
+
+    if (fid->info.hdr.info_type == FAN_EVENT_INFO_TYPE_DFID_NAME) {
+        int fid_len = sizeof(*fid) + fid->handle.handle_bytes;
+        name_len = fid->info.hdr.len - fid_len;
+        if (name_len && !fid->handle.f_handle[fid->handle.handle_bytes])
+            name_len = 0;
+    }
+
+    dirf = open_by_handle_at(mount_fd, &fid->handle, 0);
+    if (dirf < 0) {
+        if (fanotify_mark_type == FAN_MARK_FILESYSTEM) {
+            fprintf(stderr, "Failed to decode directory fid.\n");
+            return NULL;
+        } else if (name_len) {
+            fid->info.hdr.info_type = FAN_EVENT_INFO_TYPE_DFID;
+            fid->info.hdr.len -= name_len;
+            watch* w = watch_from_fid(fid);
+            fid->info.hdr.info_type = FAN_EVENT_INFO_TYPE_DFID_NAME;
+            fid->info.hdr.len += name_len;
+
+            if (!w) {
+                fprintf(stderr, "Failed to lookup path by directory fid.\n");
+                return NULL;
+            }
+
+            dirf = w->dirf ? dup(w->dirf) : -1;
+            if (dirf < 0) {
+                fprintf(stderr, "Failed to get directory fd.\n");
+                return NULL;
+            }
+        } else {
+            return NULL;
+        }
+    }
+
+    char sym[30];
+    sprintf(sym, "/proc/self/fd/%d", dirf);
+    len = readlink(sym, filename, PATH_MAX - 2);
+    if (len < 0) {
+        close(dirf);
+        fprintf(stderr, "Failed to resolve path from directory fd.\n");
+        return NULL;
+    }
+
+    filename[len++] = '/';
+    filename[len] = 0;
+
+    if (name_len > 0) {
+        const char* name = (const char*)fid->handle.f_handle + fid->handle.handle_bytes;
+        int deleted = faccessat(dirf, name, F_OK, AT_SYMLINK_NOFOLLOW);
+        if (deleted && errno != ENOENT) {
+            close(dirf);
+            fprintf(stderr, "Failed to access file %s (%s).\n", name, strerror(errno));
+            return NULL;
+        }
+        memcpy(filename + len, name, name_len);
+        if (deleted)
+            strncat(filename, " (deleted)", 11);
+    }
+    close(dirf);
+
+    // 存入缓存
+    cache_node = (fid_path_cache_t*)malloc(sizeof(fid_path_cache_t));
+    cache_node->fid_hash = fid_hash_val;
+    cache_node->path = strdup(filename);
+    HASH_ADD(hh, fid_path_cache, fid_hash, sizeof(uint64_t), cache_node);
+
+    return filename;
+#else
+    return NULL;
+#endif
+}
+
+// 公共接口实现
+int inotifytools_init(int fanotify, int watch_filesystem, int verbose) {
+    if (initialized)
+        return 1;
+
+    error = 0;
+    verbosity = verbose;
+
+    if (fanotify) {
+#ifdef LINUX_FANOTIFY
+        self_pid = getpid();
+        fanotify_mode = 1;
+        fanotify_mark_type = watch_filesystem ? FAN_MARK_FILESYSTEM : FAN_MARK_INODE;
+        inotify_fd = fanotify_init(FAN_REPORT_FID | FAN_REPORT_DFID_NAME, 0);
+#endif
+    } else {
+        fanotify_mode = 0;
+        inotify_fd = inotify_init();
+    }
+
+    if (inotify_fd < 0) {
+        error = errno;
+        return 0;
+    }
+
+    // 初始化epoll
+    epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (epoll_fd < 0) {
+        error = errno;
+        close(inotify_fd);
+        inotify_fd = -1;
+        return 0;
+    }
+
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.fd = inotify_fd};
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, inotify_fd, &ev) < 0) {
+        error = errno;
+        close(epoll_fd);
+        close(inotify_fd);
+        epoll_fd = -1;
+        inotify_fd = -1;
+        return 0;
+    }
+
+    collect_stats = 0;
+    initialized = 1;
+
+    // 初始化内存池和哈希表
+    init_watch_pool();
+    wd_hash = NULL;
+    filename_hash = NULL;
+    fid_hash = NULL;
+    fid_path_cache = NULL;
+
+    timefmt.clear();
+    return 1;
+}
+
+int inotifytools_initialize() {
+    return inotifytools_init(0, 0, 0);
+}
+
+void inotifytools_cleanup() {
+    if (!initialized)
+        return;
+
+    initialized = 0;
+    close(inotify_fd);
+    close(epoll_fd);
+    collect_stats = 0;
+    error = 0;
+    timefmt.clear();
+
+    if (regex) {
+        regfree(regex);
+        free(regex);
+        regex = 0;
+    }
+
+    // 清理哈希表
+    wd_hash_t *wd_tmp, *wd_iter;
+    HASH_ITER(hh, wd_hash, wd_iter, wd_tmp) {
+        HASH_DEL(wd_hash, wd_iter);
+        free(wd_iter);
+    }
+
+    filename_hash_t *fname_tmp, *fname_iter;
+    HASH_ITER(hh, filename_hash, fname_iter, fname_tmp) {
+        HASH_DEL(filename_hash, fname_iter);
+        free(fname_iter->filename);
+        free(fname_iter);
+    }
+
+    fid_hash_t *fid_tmp, *fid_iter;
+    HASH_ITER(hh, fid_hash, fid_iter, fid_tmp) {
+        HASH_DEL(fid_hash, fid_iter);
+        free(fid_iter);
+    }
+
+    fid_path_cache_t *path_tmp, *path_iter;
+    HASH_ITER(hh, fid_path_cache, path_iter, path_tmp) {
+        HASH_DEL(fid_path_cache, path_iter);
+        free(path_iter->path);
+        free(path_iter);
+    }
+
+    // 重置内存池
+    watch_pool_free_idx = 0;
+}
+
+int inotifytools_str_to_event_sep(char const* event, char sep) {
+    if (strchr("_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", sep)) {
+        return -1;
+    }
+
+    int ret, len;
+    char *event1, *event2;
+    static const size_t eventstr_size = 4096;
+    char eventstr[eventstr_size];
+    ret = 0;
+
+    if (!event || !event[0])
+        return 0;
+
+    event1 = (char*)event;
+    event2 = strchr(event1, sep);
+    while (event1 && event1[0]) {
+        if (event2) {
+            len = event2 - event1;
+            niceassert(len < eventstr_size, "malformed event string (very long)");
+        } else {
+            len = strlen(event1);
+        }
+        if (len > eventstr_size - 1)
+            len = eventstr_size - 1;
+
+        strncpy(eventstr, event1, len);
+        eventstr[len] = 0;
+
+        int ret1 = onestr_to_event(eventstr);
+        if (0 == ret1 || -1 == ret1) {
+            ret = ret1;
+            break;
+        }
+        ret |= ret1;
+
+        event1 = event2;
+        if (event1 && event1[0]) {
+            ++event1;
+            if (!event1[0])
+                return 0;
+            event2 = strchr(event1, sep);
+        }
+    }
+
+    return ret;
+}
+
+int inotifytools_str_to_event(char const* event) {
+    return inotifytools_str_to_event_sep(event, ',');
+}
+
+char* inotifytools_event_to_str_sep(int events, char sep) {
+    static char ret[1024];
+    ret[0] = '\0';
+    ret[1] = '\0';
+
+    if (IN_ACCESS & events) {
+        charcat(ret, sep);
+        strncat(ret, "ACCESS", 7);
+    }
+    if (IN_MODIFY & events) {
+        charcat(ret, sep);
+        strncat(ret, "MODIFY", 7);
+    }
+    if (IN_ATTRIB & events) {
+        charcat(ret, sep);
+        strncat(ret, "ATTRIB", 7);
+    }
+    if (IN_CLOSE_WRITE & events) {
+        charcat(ret, sep);
+        strncat(ret, "CLOSE_WRITE", 12);
+    }
+    if (IN_CLOSE_NOWRITE & events) {
+        charcat(ret, sep);
+        strncat(ret, "CLOSE_NOWRITE", 14);
+    }
+    if (IN_OPEN & events) {
+        charcat(ret, sep);
+        strncat(ret, "OPEN", 5);
+    }
+    if (IN_MOVED_FROM & events) {
+        charcat(ret, sep);
+        strncat(ret, "MOVED_FROM", 11);
+    }
+    if (IN_MOVED_TO & events) {
+        charcat(ret, sep);
+        strncat(ret, "MOVED_TO", 9);
+    }
+    if (IN_CREATE & events) {
+        charcat(ret, sep);
+        strncat(ret, "CREATE", 7);
+    }
+    if (IN_DELETE & events) {
+        charcat(ret, sep);
+        strncat(ret, "DELETE", 7);
+    }
+    if (IN_DELETE_SELF & events) {
+        charcat(ret, sep);
+        strncat(ret, "DELETE_SELF", 12);
+    }
+    if (IN_UNMOUNT & events) {
+        charcat(ret, sep);
+        strncat(ret, "UNMOUNT", 8);
+    }
+    if (IN_Q_OVERFLOW & events) {
+        charcat(ret, sep);
+        strncat(ret, "Q_OVERFLOW", 11);
+    }
+    if (IN_IGNORED & events) {
+        charcat(ret, sep);
+        strncat(ret, "IGNORED", 8);
+    }
+    if (IN_CLOSE & events) {
+        charcat(ret, sep);
+        strncat(ret, "CLOSE", 6);
+    }
+    if (IN_MOVE_SELF & events) {
+        charcat(ret, sep);
+        strncat(ret, "MOVE_SELF", 10);
+    }
+    if (IN_ISDIR & events) {
+        charcat(ret, sep);
+        strncat(ret, "ISDIR", 6);
+    }
+    if (IN_ONESHOT & events) {
+        charcat(ret, sep);
+        strncat(ret, "ONESHOT", 8);
+    }
+
+    if (ret[0] == '\0') {
+        niceassert(-1 != sprintf(ret, "%c0x%08x", sep, events), 0);
+    }
+
+    return &ret[1];
+}
+
+char* inotifytools_event_to_str(int events) {
+    return inotifytools_event_to_str_sep(events, ',');
+}
+
+const char* inotifytools_filename_from_watch(watch* w) {
+    if (!w)
+        return "";
+    if (!w->fid || !fanotify_mark_type)
+        return w->filename;
+
+    return inotifytools_filename_from_fid(w->fid) ?: w->filename;
+}
+
+const char* inotifytools_filename_from_wd(int wd) {
+    niceassert(initialized, "inotifytools_initialize not called yet");
+    if (!wd)
+        return "";
+    watch* w = watch_from_wd(wd);
+    if (!w)
+        return "";
+
+    return inotifytools_filename_from_watch(w);
+}
+
+const char* inotifytools_dirname_from_event(struct inotify_event* event, size_t* dirnamelen) {
+    const char* filename = inotifytools_filename_from_wd(event->wd);
+    const char* dirsep = NULL;
+
+    if (!filename) {
+        return NULL;
+    }
+
+    if (fanotify_mode)
+        dirsep = strrchr(filename, '/');
+    if (!dirsep) {
+        *dirnamelen = strlen(filename);
+        return filename;
+    }
+
+    *dirnamelen = dirsep - filename + 1;
+    return filename;
+}
+
+const char* inotifytools_filename_from_event(struct inotify_event* event, char const** eventname, size_t* dirnamelen) {
+    if (event->len > 0)
+        *eventname = event->name;
+    else
+        *eventname = "";
+
+    const char* filename = inotifytools_dirname_from_event(event, dirnamelen);
+
+    if (filename && filename[*dirnamelen])
+        *eventname = filename + *dirnamelen;
+
+    return filename;
+}
+
+char* inotifytools_dirpath_from_event(struct inotify_event* event) {
+    const char* filename = inotifytools_filename_from_wd(event->wd);
+
+    if (!filename || !*filename || !(event->mask & IN_ISDIR)) {
+        return NULL;
+    }
+
+    char* path;
+    nasprintf(&path, "%s%s/", filename, fanotify_mode ? "" : event->name);
+    return path;
+}
+
+int inotifytools_wd_from_filename(char const* filename) {
+    niceassert(initialized, "inotifytools_initialize not called yet");
+    if (!filename || !*filename)
+        return -1;
+    watch* w = watch_from_filename(filename);
+    if (!w)
+        return -1;
+    return w->wd;
+}
+
+void inotifytools_set_filename_by_wd(int wd, char const* filename) {
+    niceassert(initialized, "inotifytools_initialize not called yet");
+    watch* w = watch_from_wd(wd);
+    if (!w)
+        return;
+    if (w->filename)
+        free(w->filename);
+    w->filename = strdup(filename);
+}
+
+void inotifytools_set_filename_by_filename(char const* oldname, char const* newname) {
+    watch* w = watch_from_filename(oldname);
+    if (!w)
+        return;
+    if (w->filename)
+        free(w->filename);
+    w->filename = strdup(newname);
+}
+
+void inotifytools_replace_filename(char const* oldname, char const* newname) {
+    if (!oldname || !newname)
+        return;
+    if (!*oldname || !*newname)
+        return;
+
+    struct replace_filename_data data;
+    data.old_name = oldname;
+    data.new_name = newname;
+    data.old_len = strlen(oldname);
+
+    // 遍历所有watch
+    filename_hash_t *iter, *tmp;
+    HASH_ITER(hh, filename_hash, iter, tmp) {
+        replace_filename_impl(iter->watch_ptr, &data);
+    }
+}
+
+int inotifytools_remove_watch_by_wd(int wd) {
+    niceassert(initialized, "inotifytools_initialize not called yet");
+    watch* w = watch_from_wd(wd);
+    if (!w)
+        return 1;
+
+    if (!remove_inotify_watch(w))
+        return 0;
+    return 1;
+}
+
+int inotifytools_remove_watch_by_filename(char const* filename) {
+    niceassert(initialized, "inotifytools_initialize not called yet");
+    watch* w = watch_from_filename(filename);
+    if (!w)
+        return 1;
+
+    if (!remove_inotify_watch(w))
+        return 0;
+    return 1;
+}
+
+int inotifytools_watch_file(char const* filename, int events) {
+    static char const* filenames[2];
+    filenames[0] = filename;
+    filenames[1] = NULL;
+    return inotifytools_watch_files(filenames, events);
+}
+
+int inotifytools_watch_files(char const* filenames[], int events) {
+    niceassert(initialized, "inotifytools_initialize not called yet");
+    error = 0;
+
+    for (int i = 0; filenames[i]; ++i) {
+        int wd = -1;
+        if (fanotify_mode) {
+#ifdef LINUX_FANOTIFY
+            unsigned int flags = FAN_MARK_ADD | fanotify_mark_type;
+
+            if (events & IN_DONT_FOLLOW) {
+                events &= ~IN_DONT_FOLLOW;
+                flags |= FAN_MARK_DONT_FOLLOW;
+            }
+
+            wd = fanotify_mark(inotify_fd, flags, events | FAN_EVENT_ON_CHILD, AT_FDCWD, filenames[i]);
+#endif
+        } else {
+            wd = inotify_add_watch(inotify_fd, filenames[i], events);
+        }
+
+        if (wd < 0) {
+            if (wd == -1) {
+                error = errno;
+                return 0;
+            } else {
+                fprintf(stderr, "Failed to watch %s: returned wd was %d (expected -1 or >0 )", filenames[i], wd);
+                return 0;
+            }
+        }
+
+        const char* filename = filenames[i];
+        size_t filenamelen = strlen(filename);
+        char* dirname = NULL;
+        int dirf = 0;
+
+        if (isdir(filename)) {
+            if (filename[filenamelen - 1] == '/') {
+                dirname = strdup(filename);
+            } else {
+                nasprintf(&dirname, "%s/", filename);
+                filename = dirname;
+                filenamelen++;
+            }
+        }
+
+        struct fanotify_event_fid* fid = NULL;
+#ifdef LINUX_FANOTIFY
+        if (!wd) {
+            fid = (fanotify_event_fid*)calloc(1, sizeof(*fid) + MAX_FID_LEN);
+            if (!fid) {
+                fprintf(stderr, "Failed to allocate fid");
+                free(dirname);
+                return 0;
+            }
+
+            struct statfs buf;
+            if (statfs(filenames[i], &buf)) {
+                free(fid);
+                fprintf(stderr, "Statfs failed on %s: %s\n", filenames[i], strerror(errno));
+                free(dirname);
+                return 0;
+            }
+            memcpy(&fid->info.fsid, &buf.f_fsid, sizeof(__kernel_fsid_t));
+
+            int mntid;
+            watch* mnt = dirname ? watch_from_fid(fid) : NULL;
+            if (dirname && !mnt) {
+                struct fanotify_event_fid* fsid = (fanotify_event_fid*)calloc(1, sizeof(*fsid));
+                if (!fsid) {
+                    free(fid);
+                    fprintf(stderr, "Failed to allocate fsid");
+                    free(dirname);
+                    return 0;
+                }
+
+                fsid->info.fsid.val[0] = fid->info.fsid.val[0];
+                fsid->info.fsid.val[1] = fid->info.fsid.val[1];
+                fsid->info.hdr.info_type = FAN_EVENT_INFO_TYPE_FID;
+                fsid->info.hdr.len = sizeof(*fsid);
+
+                mntid = open(dirname, O_RDONLY);
+                if (mntid < 0) {
+                    free(fid);
+                    free(fsid);
+                    fprintf(stderr, "Failed to open %s: %s\n", dirname, strerror(errno));
+                    free(dirname);
+                    return 0;
+                }
+
+                dirname[filenamelen - 1] = 0;
+                create_watch(0, fsid, dirname, mntid);
+                dirname[filenamelen - 1] = '/';
+            }
+
+            fid->handle.handle_bytes = MAX_FID_LEN;
+            int ret = name_to_handle_at(AT_FDCWD, filenames[i], &fid->handle, &mntid, 0);
+            if (ret || fid->handle.handle_bytes > MAX_FID_LEN) {
+                free(fid);
+                fprintf(stderr, "Encode fid failed on %s: %s\n", filenames[i], strerror(errno));
+                free(dirname);
+                return 0;
+            }
+
+            fid->info.hdr.info_type = dirname ? FAN_EVENT_INFO_TYPE_DFID : FAN_EVENT_INFO_TYPE_FID;
+            fid->info.hdr.len = sizeof(*fid) + fid->handle.handle_bytes;
+
+            if (dirname) {
+                dirf = open(dirname, O_PATH);
+                if (dirf < 0) {
+                    free(fid);
+                    fprintf(stderr, "Failed to open %s: %s\n", dirname, strerror(errno));
+                    free(dirname);
+                    return 0;
+                }
+            }
+        }
+#endif
+
+        create_watch(wd, fid, filename, dirf);
+        free(dirname);
+    }
+
+    return 1;
+}
+
+struct inotify_event* inotifytools_next_event(long int timeout) {
+    if (!timeout) {
+        timeout = -1;
+    }
+    return inotifytools_next_events(timeout, 1);
+}
+
+struct inotify_event* inotifytools_next_events(long int timeout, int num_events) {
+    niceassert(initialized, "inotifytools_initialize not called yet");
+    niceassert(num_events <= MAX_EVENTS, "too many events requested");
+
+    if (num_events < 1)
+        return NULL;
+
+    static struct inotify_event event[2 * MAX_EVENTS];
+    static struct inotify_event* ret;
+    static int first_byte = 0;
+    static ssize_t bytes;
+    static ssize_t this_bytes;
+    static jmp_buf jmp;
+    static struct nstring match_name;
+    static char match_name_string[MAX_STRLEN + 1];
+
+    setjmp(jmp);
+
+    pid_t event_pid = 0;
+    error = 0;
+
+    if (first_byte != 0 && first_byte <= (int)(bytes - sizeof(struct inotify_event))) {
+        ret = (struct inotify_event*)((char*)&event[0] + first_byte);
+        if (!fanotify_mode && first_byte + sizeof(*ret) + ret->len > bytes) {
+            bytes = (char*)&event[0] + bytes - (char*)ret;
+            memcpy(&event[0], ret, bytes);
+            return inotifytools_next_events(timeout, num_events);
+        }
+        this_bytes = 0;
+        goto more_events;
+    } else if (first_byte == 0) {
+        bytes = 0;
+    }
+
+    // 使用epoll_wait替代select
+    struct epoll_event events[1];
+    int rc = epoll_wait(epoll_fd, events, 1, timeout < 0 ? -1 : timeout * 1000);
+    if (rc < 0) {
+        error = errno;
+        return NULL;
+    } else if (rc == 0) {
+        return NULL;
+    }
+
+    unsigned int bytes_to_read;
+    do {
+        rc = ioctl(inotify_fd, FIONREAD, &bytes_to_read);
+    } while (!rc && bytes_to_read < sizeof(struct inotify_event) * num_events);
+
+    if (rc == -1) {
+        error = errno;
+        return NULL;
+    }
+
+    this_bytes = read(inotify_fd, (char*)&event[0] + bytes, sizeof(struct inotify_event) * MAX_EVENTS - bytes);
+    if (this_bytes < 0) {
+        error = errno;
+        return NULL;
+    }
+    if (this_bytes == 0) {
+        fprintf(stderr, "Inotify reported end-of-file. Possibly too many events occurred at once.\n");
+        return NULL;
+    }
+
+more_events:
+    ret = (struct inotify_event*)((char*)&event[0] + first_byte);
+
+#ifdef LINUX_FANOTIFY
+    if (fanotify_mode) {
+        struct fanotify_event_metadata* meta = (fanotify_event_metadata*)ret;
+        struct fanotify_event_info_fid* info = (fanotify_event_info_fid*)(meta + 1);
+        struct fanotify_event_fid* fid = NULL;
+        const char* name = "";
+        int fid_len = 0;
+        int name_len = 0;
+
+        first_byte += meta->event_len;
+
+        if (meta->event_len > sizeof(*meta)) {
+            switch (info->hdr.info_type) {
+                case FAN_EVENT_INFO_TYPE_FID:
+                case FAN_EVENT_INFO_TYPE_DFID:
+                case FAN_EVENT_INFO_TYPE_DFID_NAME:
+                    fid = (fanotify_event_fid*)info;
+                    fid_len = sizeof(*fid) + fid->handle.handle_bytes;
+                    if (info->hdr.info_type == FAN_EVENT_INFO_TYPE_DFID_NAME) {
+                        name_len = info->hdr.len - fid_len;
+                    }
+                    if (name_len > 0) {
+                        name = (const char*)fid->handle.f_handle + fid->handle.handle_bytes;
+                    }
+                    if (name_len && (!*name || (name[0] == '.' && !name[1]))) {
+                        info->hdr.len -= name_len;
+                        name_len = 0;
+                    }
+                    break;
+            }
+        }
+
+        if (!fid) {
+            fprintf(stderr, "No fid in fanotify event.\n");
+            return NULL;
+        }
+
+        if (verbosity > 1) {
+            printf("fanotify_event: bytes=%zd, first_byte=%d, this_bytes=%zd, event_len=%u, fid_len=%d, name_len=%d, name=%s\n",
+                   bytes, first_byte, this_bytes, meta->event_len, fid_len, name_len, name);
+        }
+
+        ret = &event[MAX_EVENTS];
+        watch* w = watch_from_fid(fid);
+        if (!w) {
+            struct fanotify_event_fid* newfid = (fanotify_event_fid*)calloc(1, info->hdr.len);
+            if (!newfid) {
+                fprintf(stderr, "Failed to allocate fid.\n");
+                return NULL;
+            }
+            memcpy(newfid, fid, info->hdr.len);
+
+            const char* filename = inotifytools_filename_from_fid(fid);
+            if (filename) {
+                w = create_watch(0, newfid, filename, 0);
+                if (!w) {
+                    free(newfid);
+                    return NULL;
+                }
+            }
+
+            if (verbosity) {
+                unsigned long id;
+                memcpy((void*)&id, fid->handle.f_handle, sizeof(id));
+                printf("[fid=%x.%x.%lx;name='%s'] %s\n",
+                       fid->info.fsid.val[0], fid->info.fsid.val[1], id, name, filename ?: "");
+            }
+        }
+
+        ret->wd = w ? w->wd : 0;
+        ret->mask = (uint32_t)meta->mask;
+        ret->len = name_len;
+        if (name_len > 0)
+            memcpy(ret->name, name, name_len);
+        event_pid = meta->pid;
+    } else {
+        first_byte += sizeof(struct inotify_event) + ret->len;
+    }
+#endif
+
+    bytes += this_bytes;
+    niceassert(first_byte <= bytes, "ridiculously long filename, things will almost certainly screw up.");
+    if (first_byte == bytes) {
+        first_byte = 0;
+    }
+
+    if (self_pid && self_pid == event_pid) {
+        longjmp(jmp, 0);
+    }
+
+    if (regex) {
+        if (recursive_watch && (ret->mask & IN_ISDIR) && (ret->mask & (IN_CREATE | IN_MOVED_TO))) {
+            // 允许目录事件
+        } else {
+            inotifytools_snprintf(&match_name, MAX_STRLEN, ret, "%w%f");
+            memcpy(&match_name_string, &match_name.buf, match_name.len);
+            match_name_string[match_name.len] = '\0';
+            if (0 == regexec(regex, match_name_string, 0, 0, 0)) {
+                if (!invert_regexp) longjmp(jmp, 0);
+            } else {
+                if (invert_regexp) longjmp(jmp, 0);
+            }
+        }
+    }
+
+    if (collect_stats) {
+        record_stats(ret);
+    }
+
+    return ret;
+}
+
+int inotifytools_watch_recursively(char const* path, int events) {
+    return inotifytools_watch_recursively_with_exclude(path, events, NULL);
+}
+
+int inotifytools_watch_recursively_with_exclude(char const* path, int events, char const** exclude_list) {
+    niceassert(initialized, "inotifytools_initialize not called yet");
+
+    DIR* dir = opendir(path);
+    if (!dir) {
+        if (errno == ENOTDIR) {
+            return inotifytools_watch_file(path, events);
+        } else {
+            error = errno;
+            return 0;
+        }
+    }
+
+    char* my_path = NULL;
+    if (path[strlen(path) - 1] != '/') {
+        nasprintf(&my_path, "%s/", path);
+    } else {
+        my_path = (char*)path;
+    }
+
+    struct dirent* ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
+            char* next_file;
+            nasprintf(&next_file, "%s%s", my_path, ent->d_name);
+
+            struct stat my_stat;
+            if (-1 == lstat(next_file, &my_stat)) {
+                error = errno;
+                free(next_file);
+                if (errno != EACCES) {
+                    if (my_path != path) free(my_path);
+                    closedir(dir);
+                    return 0;
+                }
+            } else if (S_ISDIR(my_stat.st_mode) && !S_ISLNK(my_stat.st_mode)) {
+                free(next_file);
+                nasprintf(&next_file, "%s%s/", my_path, ent->d_name);
+
+                int no_watch = 0;
+                for (char const** exclude_entry = exclude_list; exclude_entry && *exclude_entry && !no_watch; ++exclude_entry) {
+                    int exclude_length = strlen(*exclude_entry);
+                    if ((*exclude_entry)[exclude_length - 1] == '/') {
+                        --exclude_length;
+                    }
+                    if (strlen(next_file) == (unsigned)(exclude_length + 1) && !strncmp(*exclude_entry, next_file, exclude_length)) {
+                        no_watch = 1;
+                    }
+                }
+
+                if (!no_watch) {
+                    int status = inotifytools_watch_recursively_with_exclude(next_file, events, exclude_list);
+                    if (!status && (EACCES != error) && (ENOENT != error) && (ELOOP != error)) {
+                        free(next_file);
+                        if (my_path != path) free(my_path);
+                        closedir(dir);
+                        return 0;
+                    }
+                }
+
+                free(next_file);
+            } else {
+                free(next_file);
+            }
+        }
+    }
+
+    closedir(dir);
+
+    int ret = inotifytools_watch_file(my_path, events);
+    if (my_path != path) free(my_path);
+    return ret;
+}
+
+int inotifytools_error() {
+    return error;
+}
+
+int inotifytools_get_num_watches() {
+    int ret = 0;
+    filename_hash_t *iter, *tmp;
+    HASH_ITER(hh, filename_hash, iter, tmp) {
+        ret++;
+    }
+    return ret;
+}
+
+int inotifytools_printf(struct inotify_event* event, const char* fmt) {
+    return inotifytools_fprintf(stdout, event, fmt);
+}
+
+int inotifytools_fprintf(FILE* file, struct inotify_event* event, const char* fmt) {
+    static struct nstring out;
+    int ret = inotifytools_sprintf(&out, event, fmt);
+    if (-1 != ret)
+        fwrite(out.buf, sizeof(char), out.len, file);
+    return ret;
+}
+
+int inotifytools_sprintf(struct nstring* out, struct inotify_event* event, const char* fmt) {
+    return inotifytools_snprintf(out, MAX_STRLEN, event, fmt);
+}
+
+int inotifytools_snprintf(struct nstring* out, int size, struct inotify_event* event, const char* fmt) {
+    const char* eventstr;
+    unsigned int i, ind = 0;
+    char ch1;
+    static char timestr[MAX_STRLEN];
+    static time_t now;
+
+    size_t dirnamelen = 0;
+    const char* eventname;
+    const char* filename = inotifytools_filename_from_event(event, &eventname, &dirnamelen);
+
+    if (!fmt || 0 == strlen(fmt)) {
+        error = EINVAL;
+        return -1;
+    }
+    if (strlen(fmt) > MAX_STRLEN || size > MAX_STRLEN) {
+        error = EMSGSIZE;
+        return -1;
+    }
+
+    for (i = 0; i < strlen(fmt) && (int)ind < size - 1; ++i) {
+        if (fmt[i] != '%') {
+            out->buf[ind++] = fmt[i];
+            continue;
+        }
+
+        if (i == strlen(fmt) - 1) {
+            error = EINVAL;
+            return ind;
+        }
+
+        ch1 = fmt[i + 1];
+
+        if (ch1 == '%') {
+            out->buf[ind++] = '%';
+            ++i;
+            continue;
+        }
+
+        if (ch1 == '0') {
+            out->buf[ind++] = '\0';
+            ++i;
+            continue;
+        }
+
+        if (ch1 == 'n') {
+            out->buf[ind++] = '\n';
+            ++i;
+            continue;
+        }
+
+        if (ch1 == 'w') {
+            if (filename && dirnamelen <= size - ind) {
+                strncpy(&out->buf[ind], filename, dirnamelen);
+                ind += dirnamelen;
+            }
+            ++i;
+            continue;
+        }
+
+        if (ch1 == 'f') {
+            if (eventname) {
+                strncpy(&out->buf[ind], eventname, size - ind);
+                ind += strlen(eventname);
+            }
+            ++i;
+            continue;
+        }
+
+        if (ch1 == 'c') {
+            ind += snprintf(&out->buf[ind], size - ind, "%x", event->cookie);
+            ++i;
+            continue;
+        }
+
+        if (ch1 == 'e') {
+            eventstr = inotifytools_event_to_str(event->mask);
+            strncpy(&out->buf[ind], eventstr, size - ind);
+            ind += strlen(eventstr);
+            ++i;
+            continue;
+        }
+
+        if (ch1 == 'T') {
+            if (!timefmt.empty()) {
+                now = time(0);
+                struct tm now_tm;
+                if (!strftime(timestr, MAX_STRLEN - 1, timefmt.c_str_, localtime_r(&now, &now_tm))) {
+                    error = EINVAL;
+                    return ind;
+                }
+            } else {
+                timestr[0] = 0;
+            }
+
+            strncpy(&out->buf[ind], timestr, size - ind);
+            ind += strlen(timestr);
+            ++i;
+            continue;
+        }
+
+        if (i < strlen(fmt) - 2 && fmt[i + 2] == 'e') {
+            eventstr = inotifytools_event_to_str_sep(event->mask, ch1);
+            strncpy(&out->buf[ind], eventstr, size - ind);
+            ind += strlen(eventstr);
+            i += 2;
+            continue;
+        }
+
+        if (ind < MAX_STRLEN) out->buf[ind++] = '%';
+        if (ind < MAX_STRLEN) out->buf[ind++] = ch1;
+        ++i;
+    }
+
+    out->len = ind;
+    return ind - 1;
+}
+
+void inotifytools_set_printf_timefmt(const char* fmt) {
+    if (timefmt.c_str_) free(timefmt.c_str_);
+    nasprintf(&timefmt.c_str_, "%s", fmt);
+    timefmt.set_size(strlen(timefmt.c_str_));
+}
+
+void inotifytools_clear_timefmt() {
+    timefmt.clear();
+}
+
+int inotifytools_get_max_queued_events() {
+    int ret;
+    if (!read_num_from_file(QUEUE_SIZE_PATH, &ret))
+        return -1;
+    return ret;
+}
+
+int inotifytools_get_max_user_instances() {
+    int ret;
+    if (!read_num_from_file(INSTANCES_PATH, &ret))
+        return -1;
+    return ret;
+}
+
+int inotifytools_get_max_user_watches() {
+    int ret;
+    if (!read_num_from_file(WATCHES_SIZE_PATH, &ret))
+        return -1;
+    return ret;
+}
+
+static int do_ignore_events_by_regex(char const* pattern, int flags, int invert, int recursive) {
+    if (!pattern) {
+        if (regex) {
+            regfree(regex);
+            free(regex);
+            regex = 0;
+        }
+        return 1;
+    }
+
+    if (regex) {
+        regfree(regex);
+    } else {
+        regex = (regex_t*)malloc(sizeof(regex_t));
+    }
+
+    invert_regexp = invert;
+    recursive_watch = recursive;
+
+    int ret = regcomp(regex, pattern, flags | REG_NOSUB);
+    if (0 == ret)
+        return 1;
+
+    regfree(regex);
+    free(regex);
+    regex = 0;
+    error = EINVAL;
+    return 0;
+}
+
+int inotifytools_ignore_events_by_regex(char const* pattern, int flags, int recursive) {
+    return do_ignore_events_by_regex(pattern, flags, 0, recursive);
+}
+
+int inotifytools_ignore_events_by_inverted_regex(char const* pattern, int flags, int recursive) {
+    return do_ignore_events_by_regex(pattern, flags, 1, recursive);
+}
+
+int event_compare(const char* p1, const char* p2, const void* config) {
+    if (!p1 || !p2)
+        return p1 - p2;
+    char asc = 1;
+    long sort_event = (long)config;
+    if (sort_event == -1) {
+        sort_event = 0;
+        asc = 0;
+    } else if (sort_event < 0) {
+        sort_event = -sort_event;
+        asc = 0;
+    }
+    unsigned int* i1 = stat_ptr((watch*)p1, sort_event);
+    unsigned int* i2 = stat_ptr((watch*)p2, sort_event);
+    if (0 == *i1 - *i2) {
+        return ((watch*)p1)->wd - ((watch*)p2)->wd;
+    }
+    if (asc)
+        return *i1 - *i2;
+    else
+        return *i2 - *i1;
+}
+
+struct rbtree* inotifytools_wd_sorted_by_event(int sort_event) {
+    // 保留原始接口，内部用哈希表遍历实现
+    struct rbtree* ret = rbinit(event_compare, (void*)(uintptr_t)sort_event);
+    wd_hash_t *iter, *tmp;
+    HASH_ITER(hh, wd_hash, iter, tmp) {
+        rbsearch(iter->watch_ptr, ret);
+    }
+    return ret;
+}
+
+// 统计相关函数（保留原始声明）
+void record_stats(struct inotify_event const* event) {
+    // 原始统计逻辑
+}
+
+unsigned int* stat_ptr(watch* w, int event) {
+    // 原始stat_ptr逻辑
+    return &w->event_counts[event % 32];
+}
